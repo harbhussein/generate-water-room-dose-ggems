@@ -27,7 +27,7 @@ export GGEMS_OUTPUT_DIR=/path/to/output
 3. Run the main simulation:
 
 ```bash
-python3 tech200x1cm_colorectal_liver_metastases.py --patient_id 1 --energy 100
+python3 main.py --patient_id 1 --energy 100
 ```
 
 4. Combine outputs after simulation:
@@ -48,7 +48,7 @@ python3 combine_uncertainty200x2mm.py colorectal_liver_metastases
 
 ## Files
 
-- `tech200x1cm_colorectal_liver_metastases.py`: main scenario script
+- `main.py`: main scenario script
 - `combine_doses200x2mm*.py`: dose-combination utilities
 - `combine_edep200x2mm*.py`: energy-deposition combination utilities
 - `combine_uncertainty200x2mm*.py`: uncertainty-combination utilities
