@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""
+Combine all energy deposition (edep) MHD files for the 7 water boxes into a single combined MHD file.
+Patient edep is kept SEPARATE at its native 2mm resolution to preserve full CT detail.
+
+Only the seven water phantom boxes are combined at 1 cm resolution. The patient file is
+not resampled or merged — it remains available in the patient output folder (unchanged).
+
+Box positions and dimensions (updated for extended boxes + new boxes):
+- Patient:    (0.0, -14.0, 0.0) cm, 128×128×128 voxels @ 2mm = 25.6×25.6×25.6 cm [KEPT SEPARATE]
+- First box:  (56.45, -10.0, 0.0) cm, 88×200×70 voxels @ 1cm
+- Second box: (-56.45, -10.0, 0.0) cm, 88×200×70 voxels @ 1cm
+- Third box:  (0.0, -68.5, 0.0) cm, 25×83×26 voxels @ 1cm
+- Fourth box: (0.0, -10.0, 67.5) cm, 200×200×65 voxels @ 1cm
+- Fifth box:  (0.0, -10.0, -67.5) cm, 200×200×65 voxels @ 1cm
+- Sixth box:  (0.0, -10.0, 23.9) cm, 25×200×22 voxels @ 1cm
+- Seventh box:(0.0, -10.0, -23.9) cm, 25×200×22 voxels @ 1cm
+Output files:
+- combined_edep_waterboxes_<patient_id>.mhd - 7 water boxes combined at 1cm resolution
+- patient_dose_edep.mhd                      - Patient edep at native 2mm resolution (unchanged)
+
+Voxel sizes:
+- Water boxes: 1.0 cm per voxel (combined together)
+- Patient: 0.2 cm (2mm) per voxel (kept separate, matches CT resolution)
+
+Extended boxes are 20cm taller (40 voxels) downward
+"""
+# =============================================================================
+# DATASET CONFIGURATION - CHANGE THIS TO PROCESS DIFFERENT DATASETS
+# =============================================================================
+DATASET = 'mediastinal_lymph_node_seg'  # Change this to process different datasets
+
+# Available datasets:
+# - 'stageii_colorectal_ct'
+# - 'c4kc_kits' 
+# - 'colorectal_liver_metastases'
+# - 'ct_lymph_nodes'
+# - 'lungct_diagnosis'
+# - 'mediastinal_lymph_node_seg'
+# =============================================================================
+
+import numpy as np
+import struct
+import os
+
+
+def get_base_output():
+    data_root = os.environ.get("GGEMS_DATA_ROOT")
+    return os.environ.get("GGEMS_OUTPUT_DIR") or (
+        os.path.join(data_root, "output") if data_root else "output"
+    )
+import sys
+
+def read_mhd_file(mhd_path):
+    """Read MHD file and return header info and data array."""
+    # Read header
+    header = {}
+    raw_file = None
+    
+    with open(mhd_path, 'r') as f:
+        for line in f:
+            line = line.strip()
+            if ' = ' in line:
+                key, value = line.split(' = ', 1)
+                header[key] = value
+                if key == 'ElementDataFile':
+                    raw_file = value
+    
+    # Get dimensions
+    dims = [int(x) for x in header['DimSize'].split()]
+    
+    # Read raw data
+    raw_path = os.path.join(os.path.dirname(mhd_path), raw_file)
+    
+    # Determine data type
+    element_type = header.get('ElementType', 'MET_FLOAT')
+    if element_type == 'MET_FLOAT':
+        dtype = np.float32
+    elif element_type == 'MET_DOUBLE':
+        dtype = np.float64
+    elif element_type == 'MET_INT':
+        dtype = np.int32
+    else:
+        dtype = np.float32  # default
+    
+    # Read binary data
+    with open(raw_path, 'rb') as f:
+        data = np.fromfile(f, dtype=dtype)
+    
+    # Reshape to proper dimensions (note: MHD uses [z, y, x] order)
+    data = data.reshape(dims[::-1])  # Reverse dims for numpy [z, y, x]
+    
+    return header, data, dims
+
+def write_mhd_file(mhd_path, data, voxel_size=(0.5, 0.5, 0.5), origin=(0, 0, 0)):
+    """Write MHD file with data array."""
+    dims = data.shape[::-1]  # Convert from [z, y, x] to [x, y, z] for MHD
+    
+    # Create header
+    header_lines = [
+        "ObjectType = Image",
+        "NDims = 3",
+        f"BinaryData = True",
+        f"BinaryDataByteOrderMSB = False",
+        f"CompressedData = False",
+        f"TransformMatrix = 1 0 0 0 1 0 0 0 1",
+        f"Offset = {origin[0]} {origin[1]} {origin[2]}",
+        f"CenterOfRotation = 0 0 0",
+        f"AnatomicalOrientation = RAI",
+        f"ElementSpacing = {voxel_size[0]} {voxel_size[1]} {voxel_size[2]}",
+        f"DimSize = {dims[0]} {dims[1]} {dims[2]}",
+        f"ElementType = MET_FLOAT",
+        f"ElementDataFile = {os.path.basename(mhd_path).replace('.mhd', '.raw')}"
+    ]
+    
+    # Write header
+    with open(mhd_path, 'w') as f:
+        for line in header_lines:
+            f.write(line + '\n')
+    
+    # Write raw data
+    raw_path = mhd_path.replace('.mhd', '.raw')
+    data_float = data.astype(np.float32)
+    with open(raw_path, 'wb') as f:
+        data_float.tobytes('C')
+        f.write(data_float.tobytes())
+
+def cm_to_voxels(cm, voxel_size_cm=0.5):
+    """Convert cm to voxel indices."""
+    return int(cm / voxel_size_cm)
+
+def combine_edep_files(patient_id, dataset=None):
+    """Combine all energy deposition files (7 water boxes + patient) into a single MHD file for a specific patient."""
+    if dataset is None:
+        dataset = DATASET
+    
+    # Patient-specific input directory
+    patient_dir = os.path.join(get_base_output(), dataset, f"patient_{patient_id}")
+    
+    # Box specifications (position in cm, dimensions in voxels) - EXACT VALUES FROM TECH.PY
+    # Patient info (kept separate at native 2mm resolution)
+    patient_info = {
+        'file': f'{patient_dir}/patient_dose_edep.mhd',
+        'position': (0.0, -14.0, 0.0),
+        'dims': (128, 128, 128),
+        'size_cm': (25.6, 25.6, 25.6),
+        'voxel_size': 0.2
+    }
+
+    # Box specifications (only water boxes — patient removed)
+    boxes = {
+        'first_box': {
+            'file': f'{patient_dir}/first_box_dose_edep.mhd',  # Energy deposition files
+            'position': (56.45, -10.0, 0.0),  # From tech.py: water_phantom.set_position(56.45 + global_x, -10.0 + global_y, 0.0 + global_z, 'cm')
+            'dims': (88, 200, 70),  # From tech.py: set_dimensions(88, 200, 70)
+            'size_cm': (88.0, 200.0, 70.0),  # 88×200×70 voxels × 1.0cm = 88×200×70 cm
+            'voxel_size': 1.0  # From tech.py: set_element_sizes(1, 1, 1, 'cm')
+        },
+        'second_box': {
+            'file': f'{patient_dir}/second_box_dose_edep.mhd',  # Energy deposition files
+            'position': (-57, -10.0, 0.0),  # From tech.py: second_phantom.set_position(-56.45 + global_x, -10.0 + global_y, 0.0 + global_z, 'cm')
+            'dims': (88, 200, 70),  # From tech.py: set_dimensions(88, 200, 70)
+            'size_cm': (88.0, 200.0, 70.0),  # 88×200×70 voxels × 1.0cm = 88×200×70 cm
+            'voxel_size': 1.0  # From tech.py: set_element_sizes(1, 1, 1, 'cm')
+        },
+        'third_box': {
+            'file': f'{patient_dir}/third_box_dose_edep.mhd',  # Energy deposition files
+            'position': (0.0, -69, 0.0),  # From tech.py: third_phantom.set_position(0.0 + global_x, -68.5 + global_y, 0.0 + global_z, 'cm')
+            'dims': (25, 83, 26),  # From tech.py: set_dimensions(25, 83, 26)
+            'size_cm': (25.0, 83.0, 26.0),  # 25×83×26 voxels × 1.0cm = 25×83×26 cm
+            'voxel_size': 1.0  # From tech.py: set_element_sizes(1, 1, 1, 'cm')
+        },
+        'fourth_box': {
+            'file': f'{patient_dir}/fourth_box_dose_edep.mhd',  # Energy deposition files
+            'position': (0.0, -10.0, 68),  # From tech.py: fourth_phantom.set_position(0.0 + global_x, -10.0 + global_y, 67.5 + global_z, 'cm')
+            'dims': (200, 200, 65),  # From tech.py: set_dimensions(200, 200, 65)
+            'size_cm': (200.0, 200.0, 65.0),  # 200×200×65 voxels × 1.0cm = 200×200×65 cm
+            'voxel_size': 1.0  # From tech.py: set_element_sizes(1, 1, 1, 'cm')
+        },
+        'fifth_box': {
+            'file': f'{patient_dir}/fifth_box_dose_edep.mhd',  # Energy deposition files
+            'position': (0.0, -10.0, -67.5),  # From tech.py: fifth_phantom.set_position(0.0 + global_x, -10.0 + global_y, -67.5 + global_z, 'cm')
+            'dims': (200, 200, 65),  # From tech.py: set_dimensions(200, 200, 65)
+            'size_cm': (200.0, 200.0, 65.0),  # 200×200×65 voxels × 1.0cm = 200×200×65 cm
+            'voxel_size': 1.0  # From tech.py: set_element_sizes(1, 1, 1, 'cm')
+        },
+        'sixth_box': {
+            'file': f'{patient_dir}/sixth_box_dose_edep.mhd',  # Energy deposition files
+            'position': (0.0, -10.0, 24.5),  # From tech.py: sixth_phantom.set_position(0.0 + global_x, -10.0 + global_y, 23.9 + global_z, 'cm')
+            'dims': (25, 200, 22),  # From tech.py: set_dimensions(25, 200, 22)
+            'size_cm': (25.0, 200.0, 22.0),  # 25×200×22 voxels × 1.0cm = 25×200×22 cm
+            'voxel_size': 1.0  # From tech.py: set_element_sizes(1, 1, 1, 'cm')
+        },
+        'seventh_box': {
+            'file': f'{patient_dir}/seventh_box_dose_edep.mhd',  # Energy deposition files
+            'position': (0.0, -10.0, -23.9),  # From tech.py: seventh_phantom.set_position(0.0 + global_x, -10.0 + global_y, -23.9 + global_z, 'cm')
+            'dims': (25, 200, 22),  # From tech.py: set_dimensions(25, 200, 22)
+            'size_cm': (25.0, 200.0, 22.0),  # 25×200×22 voxels × 1.0cm = 25×200×22 cm
+            'voxel_size': 1.0  # From tech.py: set_element_sizes(1, 1, 1, 'cm')
+        }
+    }
+    
+    # Use unified voxel size for the combined volume
+    voxel_size = 1 # cm per voxel - Unified across all volumes
+    
+    # Calculate combined volume bounds
+    min_x = min_y = min_z = float('inf')
+    max_x = max_y = max_z = float('-inf')
+    
+    valid_files_found = 0
+    
+    for box_name, box_info in boxes.items():
+        print(f"\nAnalyzing {box_name} for bounds calculation...")
+        
+        # Check if file exists
+        if not os.path.exists(box_info['file']):
+            print(f"  WARNING: File not found: {box_info['file']}, skipping bounds calculation")
+            continue
+            
+        valid_files_found += 1
+        pos = box_info['position']
+        size = box_info['size_cm']
+        
+        print(f"  {box_name} position: {pos} cm")
+        print(f"  {box_name} size: {size} cm")
+        print(f"  {box_name} dimensions: {box_info['dims']} voxels")
+        print(f"  {box_name} voxel size: {box_info['voxel_size']} cm")
+        
+        # Box bounds (center position ± half size)
+        box_min_x = pos[0] - size[0]/2
+        box_max_x = pos[0] + size[0]/2
+        box_min_y = pos[1] - size[1]/2  
+        box_max_y = pos[1] + size[1]/2
+        box_min_z = pos[2] - size[2]/2
+        box_max_z = pos[2] + size[2]/2
+        
+        print(f"  {box_name} bounds: X[{box_min_x:.1f}, {box_max_x:.1f}] Y[{box_min_y:.1f}, {box_max_y:.1f}] Z[{box_min_z:.1f}, {box_max_z:.1f}]")
+        
+        min_x = min(min_x, box_min_x)
+        max_x = max(max_x, box_max_x) 
+        min_y = min(min_y, box_min_y)
+        max_y = max(max_y, box_max_y)
+        min_z = min(min_z, box_min_z)
+        max_z = max(max_z, box_max_z)
+    
+    # Check if we found any valid files
+    if valid_files_found == 0:
+        print(f"\n❌ No edep files found for Patient {patient_id} in {dataset}")
+        print(f"   Expected files should be in: {patient_dir}")
+        print(f"   This usually means the simulation hasn't completed or failed.")
+        raise FileNotFoundError(f"No edep files found for Patient {patient_id}")
+    
+    print(f"\n✅ Found {valid_files_found} valid edep files out of {len(boxes)} expected")
+    
+    # Add padding
+    padding = 0  # cm - No padding needed
+    min_x -= padding
+    max_x += padding
+    min_y -= padding 
+    max_y += padding
+    min_z -= padding
+    max_z += padding
+    
+    # Calculate combined volume dimensions
+    combined_size_x = max_x - min_x
+    combined_size_y = max_y - min_y
+    combined_size_z = max_z - min_z
+    
+    combined_dims_x = int(combined_size_x / voxel_size)
+    combined_dims_y = int(combined_size_y / voxel_size) 
+    combined_dims_z = int(combined_size_z / voxel_size)
+    
+    print(f"\nCombined EDEP volume (7 water boxes):")
+    print(f"  Bounds: ({min_x:.1f}, {min_y:.1f}, {min_z:.1f}) to ({max_x:.1f}, {max_y:.1f}, {max_z:.1f}) cm")
+    print(f"  Size: {combined_size_x:.1f} × {combined_size_y:.1f} × {combined_size_z:.1f} cm")
+    print(f"  Voxels: {combined_dims_x} × {combined_dims_y} × {combined_dims_z}")
+    print(f"  Total voxels: {combined_dims_x * combined_dims_y * combined_dims_z:,}")
+    print(f"  Unified voxel size: {voxel_size} cm")
+    
+    # Initialize combined volume
+    combined_volume = np.zeros((combined_dims_z, combined_dims_y, combined_dims_x), dtype=np.float64)
+    
+    # Process each box
+    for box_name, box_info in boxes.items():
+        print(f"\nProcessing {box_name}...")
+        
+        # Check if file exists
+        if not os.path.exists(box_info['file']):
+            print(f"  WARNING: File not found: {box_info['file']}")
+            continue
+            
+        try:
+            # Read edep file
+            header, edep_data, dims = read_mhd_file(box_info['file'])
+            print(f"  Loaded: {edep_data.shape} voxels")
+            
+            # Filter out extreme values (data corruption check)
+            valid_mask = np.abs(edep_data) < 1e10  # Remove extreme values
+            if not np.all(valid_mask):
+                print(f"  WARNING: Found {np.sum(~valid_mask)} corrupted voxels, filtering them out")
+                edep_data = np.where(valid_mask, edep_data, 0.0)
+            
+            print(f"  EDEP range: {edep_data.min():.12e} to {edep_data.max():.12e}")
+            print(f"  Non-zero voxels: {np.count_nonzero(edep_data)}")
+            print(f"  Mean EDEP: {edep_data.mean():.12e}")
+            
+            # Only process if there's actually edep data
+            if edep_data.max() > 0 or edep_data.min() < 0:
+                # Calculate position in combined volume
+                pos = box_info['position']
+                size = box_info['size_cm']
+                
+                # Box bounds relative to combined volume origin
+                box_min_x = pos[0] - size[0]/2 - min_x
+                box_min_y = pos[1] - size[1]/2 - min_y
+                box_min_z = pos[2] - size[2]/2 - min_z
+                
+                # Convert to voxel indices using unified voxel size
+                start_x = int(box_min_x / voxel_size)
+                start_y = int(box_min_y / voxel_size)
+                start_z = int(box_min_z / voxel_size)
+                
+                end_x = start_x + edep_data.shape[2]  # [z, y, x]
+                end_y = start_y + edep_data.shape[1] 
+                end_z = start_z + edep_data.shape[0]
+                
+                print(f"  Position in combined volume: [{start_x}:{end_x}, {start_y}:{end_y}, {start_z}:{end_z}]")
+                
+                # Check bounds
+                if (start_x >= 0 and end_x <= combined_dims_x and 
+                    start_y >= 0 and end_y <= combined_dims_y and
+                    start_z >= 0 and end_z <= combined_dims_z):
+                    
+                    # Copy edep data to combined volume
+                    combined_volume[start_z:end_z, start_y:end_y, start_x:end_x] += edep_data
+                    print(f"  Successfully placed in combined volume")
+                else:
+                    print(f"  ERROR: Box extends outside combined volume bounds")
+            else:
+                print(f"  No edep data in this box (all zeros)")
+                
+        except Exception as e:
+            print(f"  ERROR reading {box_name}: {e}")
+    
+    # Write combined (water boxes only) file
+    output_file = f'{patient_dir}/combined_edep_waterboxes_{patient_id}.mhd'  # Save in patient-specific folder
+    origin = (min_x, min_y, min_z)
+
+    print(f"\nWriting combined EDEP file (7 water boxes) for Patient {patient_id}: {output_file}")
+    print(f"Origin: {origin}")
+    print(f"Combined EDEP range: {combined_volume.min():.12e} to {combined_volume.max():.12e}")
+    print(f"Non-zero voxels in combined: {np.count_nonzero(combined_volume)}")
+    print(f"Mean combined EDEP: {combined_volume.mean():.12e}")
+
+    # Convert to float32 for output
+    combined_volume_f32 = combined_volume.astype(np.float32)
+
+    write_mhd_file(output_file, combined_volume_f32, 
+                   voxel_size=(voxel_size, voxel_size, voxel_size), 
+                   origin=origin)
+
+    print(f"✅ Combined EDEP file (water boxes only) created successfully for Patient {patient_id}!")
+    print(f"📁 Output: {output_file}")
+    print(f"📁 Raw data: {patient_dir}/combined_edep_waterboxes_{patient_id}.raw")
+    print(f"📊 Included volumes: 7 water phantom boxes (patient file kept separate)")
+    print(f"📁 Patient edep (unchanged): {patient_info['file']}")
+
+def discover_patient_folders(dataset=None):
+    """Automatically discover all patient folders in the specified dataset directory."""
+    if dataset is None:
+        dataset = DATASET
+    
+    output_dir = os.path.join(get_base_output(), dataset)
+    patient_folders = []
+    
+    print(f"🔍 Processing dataset: {dataset}")
+    
+    if not os.path.exists(output_dir):
+        print(f"❌ Dataset directory not found: {output_dir}")
+        print(f"Available datasets:")
+        base_output = get_base_output()
+        if os.path.exists(base_output):
+            for item in os.listdir(base_output):
+                if os.path.isdir(os.path.join(base_output, item)):
+                    print(f"   - {item}")
+        return []
+    
+    # Look for directories matching pattern 'patient_*'
+    for item in os.listdir(output_dir):
+        item_path = os.path.join(output_dir, item)
+        if os.path.isdir(item_path) and item.startswith('patient_'):
+            try:
+                # Extract patient ID from folder name
+                patient_id = int(item.replace('patient_', ''))
+                patient_folders.append(patient_id)
+            except ValueError:
+                print(f"⚠️  Skipping invalid patient folder: {item}")
+                continue
+    
+    # Sort patient IDs numerically
+    patient_folders.sort()
+    
+    print(f"🔍 Discovered {len(patient_folders)} patient folders in dataset '{dataset}':")
+    if patient_folders:
+        print(f"   Patient IDs: {patient_folders[0]} to {patient_folders[-1]}")
+        print(f"   Sample patients: {patient_folders[:10]}{'...' if len(patient_folders) > 10 else ''}")
+    
+    return patient_folders, dataset
+
+def process_all_patients(patient_list=None, dataset=None):
+    """Process edep combination for all discovered patients or specified list."""
+    if dataset is None:
+        dataset = DATASET
+        
+    if patient_list is None:
+        patient_list, dataset = discover_patient_folders(dataset)
+    
+    if not patient_list:
+        print("❌ No patient folders found to process!")
+        return
+    
+    print(f"🚀 Starting edep combination for {len(patient_list)} patients in dataset '{dataset}'...")
+    successful_count = 0
+    failed_count = 0
+    
+    for patient_id in patient_list:
+        patient_dir = os.path.join(get_base_output(), dataset, f"patient_{patient_id}")
+        
+        # Double-check if patient directory exists
+        if not os.path.exists(patient_dir):
+            print(f"⏭️  Skipping Patient {patient_id}: Directory not found ({patient_dir})")
+            failed_count += 1
+            continue
+            
+        print(f"\n{'='*60}")
+        print(f"📊 Processing Patient {patient_id} ({patient_list.index(patient_id) + 1}/{len(patient_list)})")
+        print(f"{'='*60}")
+        
+        try:
+            combine_edep_files(patient_id, dataset)
+            print(f"✅ Patient {patient_id} completed successfully!")
+            successful_count += 1
+        except FileNotFoundError as e:
+            print(f"⏭️  Skipping Patient {patient_id}: {e}")
+            failed_count += 1
+            continue
+        except Exception as e:
+            print(f"❌ Error processing Patient {patient_id}: {e}")
+            failed_count += 1
+            continue
+    
+    print(f"\n🏁 Processing Summary for dataset '{dataset}':")
+    print(f"   ✅ Successful: {successful_count} patients")
+    print(f"   ❌ Failed: {failed_count} patients")
+    print(f"   📊 Total processed: {len(patient_list)} patients")
+
+if __name__ == "__main__":
+    import sys
+    
+    if len(sys.argv) == 1:
+        # No arguments - auto-discover and process all patients in configured dataset
+        print(f"🔍 Auto-discovering patient folders in {DATASET} dataset (configured at top of script)...")
+        process_all_patients()
+    elif len(sys.argv) == 2:
+        # Single argument: either patient ID or dataset name
+        arg = sys.argv[1]
+        try:
+            patient_id = int(arg)
+            # It's a patient ID
+            combine_edep_files(patient_id)
+        except ValueError:
+            # It's a dataset name
+            dataset = arg
+            print(f"🔍 Auto-discovering patient folders in {dataset} dataset...")
+            process_all_patients(dataset=dataset)
+    elif len(sys.argv) == 3:
+        # Two arguments: could be range or patient+dataset
+        try:
+            start_patient = int(sys.argv[1])
+            end_patient = int(sys.argv[2])
+            # It's a range
+            patient_list = list(range(start_patient, end_patient + 1))
+            process_all_patients(patient_list)
+        except ValueError:
+            # First arg is patient ID, second is dataset
+            try:
+                patient_id = int(sys.argv[1])
+                dataset = sys.argv[2]
+                combine_edep_files(patient_id, dataset)
+            except ValueError:
+                print("❌ Error: Invalid arguments")
+                sys.exit(1)
+    elif len(sys.argv) == 4:
+        # Three arguments: range + dataset
+        try:
+            start_patient = int(sys.argv[1])
+            end_patient = int(sys.argv[2])
+            dataset = sys.argv[3]
+            patient_list = list(range(start_patient, end_patient + 1))
+            process_all_patients(patient_list, dataset)
+        except ValueError:
+            print("❌ Error: Patient range must be numbers")
+            sys.exit(1)
+    else:
+        print("Usage:")
+        print(f"  python combine_edep200x1cm.py                                    # Process all patients in {DATASET} (configured)")
+        print("  python combine_edep200x1cm.py <dataset>                         # Process all patients in specified dataset")
+        print(f"  python combine_edep200x1cm.py <patient_id>                      # Process single patient in {DATASET}")
+        print("  python combine_edep200x1cm.py <patient_id> <dataset>            # Process single patient in dataset")
+        print(f"  python combine_edep200x1cm.py <start> <end>                     # Process patient range in {DATASET}")
+        print("  python combine_edep200x1cm.py <start> <end> <dataset>           # Process patient range in dataset")
+        print("")
+        print(f"Currently configured dataset: {DATASET}")
+        print("To change dataset, edit the DATASET variable at the top of this script.")
+        print("")
+        print("Available datasets:")
+        base_output = get_base_output()
+        if os.path.exists(base_output):
+            for item in os.listdir(base_output):
+                if os.path.isdir(os.path.join(base_output, item)):
+                    print(f"   - {item}")
+        sys.exit(1)

@@ -1,0 +1,9 @@
+spekpy>=2.0.0
+numpy>=1.19.0
+pandas>=1.1.0
+scipy>=1.5.0
+scikit-learn>=0.24.0
+joblib>=1.0.0
+
+# GGEMS must be installed separately and made available as the `ggems`
+# Python module. See https://github.com/GGEMS/GGEMS.

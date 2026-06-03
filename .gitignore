@@ -1,0 +1,8 @@
+# Ignore outputs and large binaries
+output/
+*.raw
+*.mhd
+*.raw.gz
+*.log
+__pycache__/
+*.pyc
